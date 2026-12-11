@@ -29,7 +29,7 @@ def token_hash(token):
 
 
 class ReviewStore:
-    def __init__(self, directory, root):
+    def __init__(self, directory, root, migrate_from=None):
         self.directory = directory
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.actions_dir = directory / "actions"
@@ -40,6 +40,7 @@ class ReviewStore:
         self.database.touch(mode=0o600, exist_ok=True)
         with self.transaction() as db:
             db.execute("CREATE TABLE IF NOT EXISTS settings (root TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS dataset_migration (moved_at TEXT NOT NULL)")
             db.execute("""CREATE TABLE IF NOT EXISTS users (
                 id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, role TEXT NOT NULL,
                 salt BLOB NOT NULL, password BLOB NOT NULL, enabled INTEGER NOT NULL DEFAULT 1)""")
@@ -48,17 +49,35 @@ class ReviewStore:
                 expires INTEGER NOT NULL)""")
             db.execute("""CREATE TABLE IF NOT EXISTS login_limit (
                 id INTEGER PRIMARY KEY CHECK(id = 1), attempts INTEGER NOT NULL, reset_at INTEGER NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS station_leases (
+                station TEXT PRIMARY KEY, session TEXT NOT NULL UNIQUE,
+                user_id INTEGER NOT NULL, expires INTEGER NOT NULL)""")
             setting = db.execute("SELECT root FROM settings").fetchone()
             if setting is None:
+                if migrate_from:
+                    raise ValueError("No existing review state to migrate")
                 db.execute("INSERT INTO settings VALUES (?)", (str(root),))
+            elif migrate_from:
+                if setting["root"] != str(migrate_from) or migrate_from == root:
+                    raise ValueError("Migration source must match the previous dataset root")
+                if any(action["status"] in {"pending", "applying", "reverting"}
+                       for _, actions in self.action_lists() for action in actions):
+                    raise ValueError("Resolve pending or interrupted moves on the old dataset first")
+                db.execute("UPDATE settings SET root=?", (str(root),))
+                db.execute("DELETE FROM dataset_migration")
+                db.execute("INSERT INTO dataset_migration VALUES (?)", (timestamp(),))
+                db.execute("DELETE FROM sessions")
+                db.execute("DELETE FROM station_leases")
             elif setting["root"] != str(root):
                 raise ValueError("This state directory belongs to a different dataset root")
+            migration = db.execute("SELECT moved_at FROM dataset_migration").fetchone()
+            self.migrated_at = migration["moved_at"] if migration else ""
 
     @contextmanager
-    def transaction(self):
+    def transaction(self, write=True):
         with closing(sqlite3.connect(self.database, timeout=30)) as db, db:
             db.row_factory = sqlite3.Row
-            db.execute("BEGIN IMMEDIATE")
+            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             yield db
 
     def create_user(self, username, role, password):
@@ -92,6 +111,7 @@ class ReviewStore:
             else:
                 db.execute("UPDATE users SET salt = ?, password = ? WHERE id = ?", (*fields, user["id"]))
             db.execute("DELETE FROM sessions WHERE user_id = ?", (user["id"],))
+            db.execute("DELETE FROM station_leases WHERE user_id = ?", (user["id"],))
 
     def login(self, username, password):
         if len(password.encode()) > 1024:

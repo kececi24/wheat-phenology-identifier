@@ -36,12 +36,15 @@ button, select, #folder { padding: 6px; }
 <button id="browse" type="button">Browse images</button>
 <button id="pending" type="button">My pending moves</button>
 <button id="activity" type="button">My activity</button>
+<button id="ai-audits" type="button" hidden>AI flags</button>
 <button id="sign-out" type="button">Sign out</button>
 </nav>
 <section id="review">
 <form id="folder-form">
 <label>Folder <input id="folder" value="." placeholder="Station or subfolder within the dataset"></label>
 <button id="load" type="submit">Load folder</button>
+<button id="release-station" type="button" hidden>Release station</button>
+<datalist id="stations"></datalist>
 <span id="root"></span>
 </form>
 <nav aria-label="Image controls">
@@ -68,6 +71,14 @@ button, select, #folder { padding: 6px; }
 <button id="reload-actions" type="button">Refresh</button>
 <ul id="actions"></ul>
 </section>
+<section id="audit-panel" hidden>
+<h2>AI flags</h2>
+<label>Audit <select id="audit-job"></select></label>
+<button id="audit-refresh" type="button">Refresh</button>
+<button id="audit-more" type="button" hidden>Next flags</button>
+<p id="audit-status"></p>
+<ul id="audit-flags"></ul>
+</section>
 </main>
 <p id="message" role="status"></p>
 <script>
@@ -80,12 +91,15 @@ let loadedFolder = ".";
 let actions = [];
 let pendingByPath = new Map();
 let panel = "browse";
+let claimedFolder = null;
+let leaseTimer = null;
+let auditCursor = "";
 const admin = () => session?.role === "admin";
 const pageSize = () => Number(element("page-size").value);
 const pageStart = () => Math.floor(index / pageSize()) * pageSize();
 function lastAction() {
   if (!admin()) return actions.find(action => action.status === "pending");
-  return actions.filter(action => action.status === "applied")
+  return actions.filter(action => action.status === "applied" && action.undo_available !== false)
     .reduce((latest, action) => !latest || action.applied_at > latest.applied_at ? action : latest, null);
 }
 
@@ -95,6 +109,7 @@ function controls() {
   const unavailable = busy || !current || !!pending;
   element("load").disabled = busy;
   element("folder").disabled = busy;
+  element("release-station").disabled = busy || !claimedFolder;
   element("page-size").disabled = busy;
   element("previous").disabled = busy || pageStart() === 0 || !current;
   element("next").disabled = busy || pageStart() + pageSize() >= images.length;
@@ -106,10 +121,73 @@ function controls() {
   element("undo").disabled = busy || !lastAction();
   element("cancel").hidden = !pending;
   element("cancel").disabled = busy || !pending;
-  for (const id of ["browse", "pending", "activity", "sign-out", "apply-selected", "reject-selected", "reload-actions"]) {
+  for (const id of ["browse", "pending", "activity", "sign-out", "apply-selected", "reject-selected",
+    "reload-actions", "ai-audits", "audit-job", "audit-refresh", "audit-more"]) {
     element(id).disabled = busy;
   }
   for (const input of element("gallery").querySelectorAll("input")) input.disabled = busy;
+}
+
+async function showAudits(reset = true) {
+  if (busy) return;
+  panel = "audit";
+  element("review").hidden = element("action-panel").hidden = true;
+  element("audit-panel").hidden = false;
+  busy = true;
+  controls();
+  try {
+    const picker = element("audit-job");
+    const selected = picker.value;
+    if (reset) {
+      auditCursor = "";
+      const {jobs} = await request("/api/audits");
+      picker.replaceChildren();
+      for (const job of jobs) {
+        const option = document.createElement("option");
+        option.value = job.id;
+        option.textContent = job.folder + " · " + job.model + " · " + job.status + " · " + job.created_at;
+        option.selected = selected === job.id;
+        picker.append(option);
+      }
+    }
+    const list = element("audit-flags");
+    list.replaceChildren();
+    element("audit-more").hidden = true;
+    if (!picker.value) {
+      element("audit-status").textContent = "No audit jobs yet.";
+      return;
+    }
+    const {audit, flags} = await request("/api/audits?" + new URLSearchParams({job: picker.value, after: auditCursor}));
+    element("audit-status").textContent = audit.status + " · " + audit.processed + " processed · " +
+      audit.flags + " flagged · " + audit.uncertain + " uncertain" + (audit.error ? " · " + audit.error : "");
+    for (const flag of flags) {
+      const row = document.createElement("li");
+      row.textContent = flag.path + " · " + flag.action + " · " + flag.reason + " ";
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = "Add to approval queue";
+      button.onclick = async () => {
+        button.disabled = true;
+        try {
+          await post("/api/audit-proposal", {job: flag.job_id, path: flag.path});
+          button.textContent = "Queued";
+          await refreshActions();
+        } catch (error) {
+          element("message").textContent = error.message;
+          if (button.textContent !== "Queued") button.disabled = false;
+        }
+      };
+      row.append(button);
+      list.append(row);
+    }
+    if (flags.length) auditCursor = flags.at(-1).path;
+    element("audit-more").hidden = flags.length < 100;
+  } catch (error) {
+    element("message").textContent = error.message;
+  } finally {
+    busy = false;
+    controls();
+  }
 }
 
 function display() {
@@ -176,6 +254,13 @@ async function loadFolder(event) {
   try {
     await refreshActions();
     const folder = element("folder").value || ".";
+    if (session.station_lease_seconds) {
+      await post("/api/station-lease", {operation: "claim", folder});
+      claimedFolder = folder;
+      images = [];
+      index = 0;
+      display();
+    }
     const body = await request("/api/images?folder=" + encodeURIComponent(folder));
     loadedFolder = folder;
     images = body.images;
@@ -198,6 +283,42 @@ function post(endpoint, payload) {
     body: JSON.stringify(payload)
   });
 }
+
+async function refreshLease() {
+  if (!claimedFolder || busy) return;
+  const folder = claimedFolder;
+  try {
+    await post("/api/station-lease", {operation: "renew", folder});
+  } catch (error) {
+    if (claimedFolder !== folder) return;
+    claimedFolder = null;
+    loadedFolder = ".";
+    images = [];
+    index = 0;
+    display();
+    element("message").textContent = error.message;
+  }
+}
+
+element("release-station").onclick = async () => {
+  if (busy) return;
+  busy = true;
+  controls();
+  try {
+    await post("/api/station-lease", {operation: "release"});
+    claimedFolder = null;
+    loadedFolder = ".";
+    images = [];
+    index = 0;
+    element("message").textContent = "Station released.";
+    display();
+  } catch (error) {
+    element("message").textContent = error.message;
+  } finally {
+    busy = false;
+    controls();
+  }
+};
 
 async function move(action) {
   if (busy || !images[index]) return;
@@ -288,8 +409,9 @@ function renderActions() {
     const row = document.createElement("li");
     const labels = {pending: "Pending", applied: "Applied", rejected: "Rejected", failed: "Couldn’t apply", cancelled: "Cancelled", reverted: "Reverted"};
     const text = document.createTextNode(
-      (admin() ? action.reviewer + " · " : "") + (labels[action.status] || action.status) +
-      " · " + action.source + " → " + action.destination + (action.error ? " · " + action.error : "")
+      (admin() ? (action.audit ? action.audit.model + " · " : "") + action.reviewer + " · " : "") +
+      (labels[action.status] || action.status) + " · " + action.source + " → " + action.destination +
+      (action.audit ? " · " + action.audit.reason : "") + (action.error ? " · " + action.error : "")
     );
     if (pending && admin()) {
       const check = document.createElement("input");
@@ -329,11 +451,40 @@ function renderActions() {
 async function showPanel(name) {
   if (busy) return;
   panel = name;
+  element("audit-panel").hidden = true;
   element("review").hidden = name !== "browse";
   element("action-panel").hidden = name === "browse";
   if (name === "browse") {
+    if (session.station_lease_seconds && !claimedFolder) {
+      element("message").textContent = "Choose a station folder and load it to claim it.";
+      return;
+    }
     element("folder").value = loadedFolder;
-    await loadFolder();
+    if (session.station_lease_seconds) {
+      element("release-station").hidden = false;
+      element("folder").setAttribute("list", "stations");
+      element("folder").value = "";
+      element("message").textContent = "Choose a station folder and load it to claim it.";
+      controls();
+      clearInterval(leaseTimer);
+      leaseTimer = setInterval(refreshLease, session.station_lease_seconds * 1000 / 3);
+      try {
+        const {stations} = await request("/api/stations");
+        for (const station of stations) {
+          const option = document.createElement("option");
+          option.value = station;
+          element("stations").append(option);
+        }
+        if (stations.length === 1 && stations[0] === ".") {
+          element("folder").value = ".";
+          await loadFolder();
+        }
+      } catch (error) {
+        element("message").textContent = error.message;
+      }
+    } else {
+      await loadFolder();
+    }
     return;
   }
   busy = true;
@@ -360,6 +511,7 @@ async function start() {
     element("workspace").hidden = false;
     element("account").textContent = session.username + " · " + session.role;
     element("activity").textContent = admin() ? "Action history" : "My activity";
+    element("ai-audits").hidden = !session.ai_audits;
     element("undo").textContent = admin() ? "Undo last move" : "Undo last proposal";
     if (!admin()) {
       element("bad").textContent = "Propose bad_images move";
@@ -400,6 +552,10 @@ element("sign-out").onclick = async () => {
 element("browse").onclick = () => showPanel("browse");
 element("pending").onclick = () => showPanel("pending");
 element("activity").onclick = () => showPanel("activity");
+element("ai-audits").onclick = () => showAudits();
+element("audit-refresh").onclick = () => showAudits();
+element("audit-job").onchange = () => showAudits();
+element("audit-more").onclick = () => showAudits(false);
 element("reload-actions").onclick = () => showPanel(panel);
 element("apply-selected").onclick = () => decide(selectedActions(), "apply");
 element("reject-selected").onclick = () => decide(selectedActions(), "reject");

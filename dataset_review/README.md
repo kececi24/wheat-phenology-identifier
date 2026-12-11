@@ -1,5 +1,38 @@
 # Dataset review app
 
+## QNAP and team deployment
+
+Mount the QNAP dataset on the Linux app server first. NFSv4 and SMB can use the same folder layout as the existing project. The app accepts an already mounted share. An SSHFS mount is also configurable, but use it for moves only after verifying cross-folder hard links and undo on that share. Keep each image and its allowed destinations on the same filesystem. Store the account database, actions, and audit progress on local disk.
+
+Copy [config.example.toml](config.example.toml) to a deployment config and set the paths, mount source, and filesystem type. On Linux, use `findmnt -n -o SOURCE,FSTYPE --mountpoint /srv/tarbil/images` to confirm the source and type. Test moving a scratch image between camera folders, quarantining it, and undoing each move before giving the app write access to production images. For systemd, configure a dedicated service account and `RequiresMountsFor=/srv/tarbil/images`. Keep the underlying unmounted directory unwritable to that account.
+
+```bash
+python -m dataset_review.image_viewer --config /etc/tarbil-review/review.toml --create-admin admin
+python -m dataset_review.image_viewer --config /etc/tarbil-review/review.toml --create-reviewer reviewer1
+python -m dataset_review.image_viewer --config /etc/tarbil-review/review.toml
+```
+
+For team access, set `server.public_origin` to the full internal HTTPS origin and forward that origin to the app port through a reverse proxy. Preserve the external `Host` header and forward the request `Origin` unchanged. Include the browser-visible port in the origin if it is nondefault. For direct HTTPS, also configure `server.host`, `server.tls_cert`, and `server.tls_key`. Without a public origin, use the existing localhost and SSH forwarding workflow.
+
+To migrate existing accounts and history, resolve pending and interrupted moves on the old dataset, stop the old viewer and worker, and back up the state directory. Copy the state directory to the configured local path and verify that the mounted dataset has the expected content. Archive any old `audit/` directory separately. Run `python -m dataset_review.image_viewer --config /etc/tarbil-review/review.toml --migrate-state-from /old/absolute/dataset/root` before starting the viewer. This revokes existing sessions and retains the old action history for reference. Undo is available for moves applied after migration.
+
+With station leases enabled, a reviewer loads a station or subfolder to claim it. The browser renews the claim while open. Loading a different station switches the claim, and **Release station**, logout, or expiry makes it available to another reviewer. The server enforces the claim for folder listings, previews, and new proposals. Admins can review and approve across stations. Set `station_lease_seconds = 0` to disable this behavior.
+
+### Local AI audits over MCP
+
+Start a local OpenAI-compatible vision endpoint and set its URL and model in `[audit]`. Keep the endpoint on a trusted host because the worker sends image previews to it. Install the [MCP SDK dependency](requirements-mcp.txt) into the agent tool's Python environment. The worker needs the project's Pillow and NumPy dependencies.
+
+```bash
+python -m pip install -r dataset_review/requirements-mcp.txt
+python -m dataset_review.audit_worker --config /etc/tarbil-review/review.toml
+```
+
+Configure the local agent to spawn `python -m dataset_review.mcp_server --config /etc/tarbil-review/review.toml` using MCP stdio, with the working directory at the repo root. An agent on another machine can launch the same command on the app server over `ssh -T`, with the repo root as the remote working directory. Both processes use the same config and local state. The MCP tools can queue an audit, list jobs, check status, page through flags, and resume a paused audit. Run the worker with read-only dataset access when deploying it under a separate identity. Give it write access to the local audit state only.
+
+Start with `start_audit(folder="01.01", limit=1000, mode="triage")`. Triage uses the existing cleaner and optionally an ensemble CSV to select model candidates. `mode="all"` sends decodable images to the model. Camera and magnification suggestions require configured reference frames. The worker records progress and flags in local SQLite. Admins can inspect flags in **AI flags**, submit them to the **Approval queue**, and apply them through the existing workflow. Model reads produce no human view log entries.
+
+## Local and SSH access
+
 Run these commands on the machine holding the dataset, from the repository root, with Python and Pillow installed. The input is a station folder or dataset root. Create the admin and individual reviewer accounts before starting the server. Passwords are entered at a prompt.
 
 ```bash
