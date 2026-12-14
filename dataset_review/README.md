@@ -1,5 +1,7 @@
 # Dataset review app
 
+The Turkish phenology labeling interface is available at `/labeling`. It uses the separate labeling APIs documented in the [integration contract](labeling-api.md).
+
 ## QNAP and team deployment
 
 Mount the QNAP dataset on the Linux app server first. NFSv4 and SMB can use the same folder layout as the existing project. The app accepts an already mounted share. An SSHFS mount is also configurable, but use it for moves only after verifying cross-folder hard links and undo on that share. Keep each image and its allowed destinations on the same filesystem. Store the account database, actions, and audit progress on local disk.

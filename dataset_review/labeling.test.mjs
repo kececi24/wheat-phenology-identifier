@@ -1,0 +1,49 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {labelPayload, safePreviewURL, saveAndAdvance, stages} from "./labeling.mjs";
+
+test("uses the seven project stages and serializes a consecutive pair in order", () => {
+  assert.deepEqual(stages.map(([code]) => code), [1, 2, 3, 4, 5, 6, 7]);
+  assert.deepEqual(labelPayload("stable-id", "good", "10X", [5, 4]), {
+    image_id: "stable-id", quality: "good", magnification: "10X", stages: [4, 5],
+  });
+  assert.deepEqual(labelPayload("stable-id", "unsure", "1X", [7]).stages, [7]);
+});
+
+test("rejects invalid quality, magnification and stage choices before saving", () => {
+  for (const invalid of [[], [4, 7], [4, 4], [1, 2, 3], [0], [8], ["4"]]) {
+    assert.throws(() => labelPayload("image", "good", "1X", invalid), /evre/);
+  }
+  assert.throws(() => labelPayload("image", "", "1X", [1]), /kalitesi/);
+  assert.throws(() => labelPayload("image", "good", "2X", [1]), /kamera açısı/);
+});
+
+test("a successful response advances to the server-selected image and sends no user ID", async () => {
+  const label = labelPayload("first", "good", "1X", [1]);
+  let displayed = "first";
+  await saveAndAdvance(async payload => {
+    assert.equal(payload.image_id, "first");
+    assert.equal(Object.hasOwn(payload, "user_id"), false);
+    return {image: {image_id: "second"}};
+  }, label, work => { displayed = work.image.image_id; });
+  assert.equal(displayed, "second");
+});
+
+test("a failed save leaves the current image and selected labels intact", async () => {
+  const label = labelPayload("first", "bad", "10X", [4, 5]);
+  let displayed = "first";
+  await assert.rejects(saveAndAdvance(async () => {
+    throw new Error("Save failed");
+  }, label, () => { displayed = "second"; }), /Save failed/);
+  assert.equal(displayed, "first");
+  assert.deepEqual(label.stages, [4, 5]);
+});
+
+test("previews are restricted to same-origin image endpoints", () => {
+  const origin = "https://review.internal";
+  assert.equal(safePreviewURL("/image?id=abc", origin), "/image?id=abc");
+  assert.equal(safePreviewURL(origin + "/api/labeling/preview?id=123", origin), "/api/labeling/preview?id=123");
+  for (const path of ["https://other.example/image", "/api/actions", "javascript:alert(1)"]) {
+    assert.throws(() => safePreviewURL(path, origin), /geçersiz/);
+  }
+});
