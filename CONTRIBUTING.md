@@ -1,4 +1,4 @@
-# Contributing to AI Connect
+# Contributing 
 
 This file holds the naming rules for **branches** and **commit messages**, and explains the **CI checks** every pull request must pass. Every member follows them for every change.
 
