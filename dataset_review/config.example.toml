@@ -1,0 +1,36 @@
+[dataset]
+root = "/srv/tarbil/images"
+
+# Match the mounted export exactly as it appears in Linux mount information.
+[dataset.mount]
+point = "/srv/tarbil/images"
+source = "qnap.internal:/tarbil"
+filesystem = "nfs4"
+
+[server]
+host = "127.0.0.1"
+port = 8765
+state_dir = "/var/lib/tarbil-review"
+# Unset for localhost access through SSH.
+# public_origin = "https://review.internal"
+# For direct HTTPS, set public_origin, both TLS files, and the desired host.
+# tls_cert = "/etc/tarbil-review/cert.pem"
+# tls_key = "/etc/tarbil-review/key.pem"
+
+[review]
+station_lease_seconds = 300
+
+# Remove this section to disable the AI audit integration.
+[audit]
+model_url = "http://127.0.0.1:8000/v1/chat/completions"
+model = "Qwen/Qwen2.5-VL-7B-Instruct"
+long_edge = 960
+concurrency = 2
+timeout_seconds = 60
+max_images = 300000
+# ensemble_csv = "/var/lib/tarbil-review/magnification_audit.csv"
+
+# Optional verified references for one source image folder. Paths are relative to dataset.root.
+# [audit.references."01.01/2015/K1/1X"]
+# "1X" = "01.01/2015/K1/1X/verified-1x.jpg"
+# "10X" = "01.01/2015/K1/10X/verified-10x.jpg"

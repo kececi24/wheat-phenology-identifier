@@ -1,10 +1,11 @@
 """Approval workflow for a single dataset."""
 
-import os
 import secrets
+from hashlib import file_digest
 
 from dataset_files import move_image
 from .review_store import timestamp
+from .settings import StorageUnavailable
 
 
 def fingerprint(path):
@@ -13,29 +14,61 @@ def fingerprint(path):
 
 
 class ActionQueue:
-    def __init__(self, store, root):
+    def __init__(self, store, root, mount=None):
         self.store = store
         self.root = root
+        self.mount = mount
 
     def path(self, relative):
         path = self.root / relative
-        if path.resolve() != path or not path.is_relative_to(self.root) or path == self.root:
+        if not path.is_relative_to(self.root) or path == self.root:
+            raise ValueError("Action path is outside the dataset or redirected")
+        if self.mount:
+            self.mount.check(path)
+        if path.resolve() != path:
             raise ValueError("Action path is outside the dataset or redirected")
         return path
 
-    def matches(self, relative, expected):
+    def matches(self, relative, expected, digest=None):
         try:
             path = self.path(relative)
-            return path.is_file() and fingerprint(path) == expected
-        except (OSError, ValueError):
+            actual = fingerprint(path)
+            if not path.is_file():
+                return False
+            if digest is None:
+                return actual == expected
+            if actual[2] != expected[2]:
+                return False
+            with path.open("rb") as stream:
+                return file_digest(stream, "sha256").hexdigest() == digest and fingerprint(path) == actual
+        except (FileNotFoundError, ValueError):
             return False
+        except OSError as error:
+            if self.mount:
+                raise StorageUnavailable("Cannot verify image identity on the dataset mount") from error
+            return False
+
+    def absent(self, relative):
+        try:
+            self.path(relative).lstat()
+        except FileNotFoundError:
+            return True
+        except OSError as error:
+            if self.mount:
+                raise StorageUnavailable("Cannot verify path availability on the dataset mount") from error
+            raise
+        return False
 
     def list(self, user):
         if user["role"] == "admin":
             records = [action for _, actions in self.store.action_lists() for action in actions]
         else:
             records = self.store.user_actions(user["id"])
-        return sorted(records, key=lambda item: item["created_at"], reverse=True)
+        return sorted(
+            ({**item, "undo_available": item.get("applied_at", "") >= self.store.migrated_at}
+             if item["status"] == "applied" else item for item in records),
+            key=lambda item: item["created_at"], reverse=True,
+        )
 
     def find(self, user, action_id):
         lists = (self.store.action_lists() if user["role"] == "admin"
@@ -46,7 +79,7 @@ class ActionQueue:
                     return owner, actions, action
         raise ValueError("Action is unavailable")
 
-    def propose(self, user, source, destination, expected):
+    def propose(self, user, source, destination, expected, *, audit=None):
         source = self.path(source.relative_to(self.root).as_posix())
         destination = self.path(destination.relative_to(self.root).as_posix())
         source_id = fingerprint(source)
@@ -56,14 +89,29 @@ class ActionQueue:
         actions = self.store.user_actions(user["id"])
         if any(item["source"] == relative and item["status"] == "pending" for item in actions):
             raise ValueError("You already have a pending proposal for this image")
+        if audit is not None and any(
+            item["source"] == relative and item.get("audit", {}).get("job_id") == audit["job_id"]
+            and item["status"] in {"pending", "applied"}
+            for _, records in self.store.action_lists() for item in records
+        ):
+            raise ValueError("This audit flag is already in the approval history")
         action = {
             "id": secrets.token_urlsafe(18), "reviewer": user["username"],
             "source": relative, "destination": destination.relative_to(self.root).as_posix(),
             "fingerprint": source_id, "created_at": timestamp(), "status": "pending",
         }
+        if self.mount or audit is not None:
+            with source.open("rb") as stream:
+                action["content_sha256"] = file_digest(stream, "sha256").hexdigest()
+            if fingerprint(source) != source_id:
+                raise ValueError("Image changed while verifying its content")
+        if audit is not None:
+            if action["content_sha256"] != audit["sha256"]:
+                raise ValueError("Image changed since the model audit")
+            action["audit"] = {key: audit[key] for key in ("job_id", "model", "reason")}
         actions.append(action)
         self.store.save_actions(user["id"], actions)
-        if user["role"] == "admin":
+        if user["role"] == "admin" and audit is None:
             return self.decide(user, action["id"], "apply")
         return action
 
@@ -88,7 +136,7 @@ class ActionQueue:
     def undo(self, user, action_id):
         if user["role"] != "admin":
             return self.decide(user, action_id, "cancel")
-        applied = [item for item in self.list(user) if item["status"] == "applied"]
+        applied = [item for item in self.list(user) if item["status"] == "applied" and item["undo_available"]]
         latest = max(applied, key=lambda item: item["applied_at"], default=None)
         if latest is None or latest["id"] != action_id:
             raise ValueError("Only the latest applied move can be undone")
@@ -98,11 +146,14 @@ class ActionQueue:
     def transfer(self, user, owner, actions, action, reverse):
         start, end = ("destination", "source") if reverse else ("source", "destination")
         original, destination = action[start], action[end]
+        digest = action.get("content_sha256")
         try:
-            if not self.matches(original, action["fingerprint"]):
+            if not self.matches(original, action["fingerprint"], digest):
                 raise ValueError("The source image changed or is missing")
-            if os.path.lexists(self.path(destination)):
+            if not self.absent(destination):
                 raise FileExistsError("The destination already exists")
+        except StorageUnavailable:
+            raise
         except (OSError, ValueError) as error:
             action.update(status="applied" if reverse else "failed", error=str(error),
                           decided_by=user["username"], updated_at=timestamp())
@@ -113,7 +164,13 @@ class ActionQueue:
                       decided_by=user["username"], updated_at=timestamp())
         self.store.save_actions(owner, actions)
         try:
-            move_image(self.path(original), self.path(destination), tuple(action["fingerprint"][2:]))
+            source = self.path(original)
+            current = fingerprint(source)
+            if not self.matches(original, action["fingerprint"], digest):
+                raise ValueError("The source image changed during approval")
+            move_image(source, self.path(destination), tuple(current[2:]))
+        except StorageUnavailable:
+            raise
         except (OSError, ValueError) as error:
             self.reconcile(action, str(error), interrupted=False)
         else:
@@ -132,11 +189,14 @@ class ActionQueue:
     def reconcile(self, action, error, interrupted):
         reverse = action["status"] == "reverting"
         start, end = ("destination", "source") if reverse else ("source", "destination")
-        source_matches = self.matches(action[start], action["fingerprint"])
-        destination_matches = self.matches(action[end], action["fingerprint"])
+        digest = action.get("content_sha256")
+        source_matches = self.matches(action[start], action["fingerprint"], digest)
+        destination_matches = self.matches(action[end], action["fingerprint"], digest)
         try:
-            source_absent = not self.path(action[start]).exists()
-            destination_absent = not self.path(action[end]).exists()
+            source_absent = self.absent(action[start])
+            destination_absent = self.absent(action[end])
+        except StorageUnavailable:
+            raise
         except (OSError, ValueError):
             source_absent = destination_absent = False
         if source_absent and destination_matches:

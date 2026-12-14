@@ -9,9 +9,10 @@ from http.cookies import CookieError, SimpleCookie
 import hmac
 import json
 import sqlite3
+import ssl
 from pathlib import Path
 import secrets
-from threading import RLock
+from threading import BoundedSemaphore, RLock
 from urllib.parse import parse_qs, urlsplit
 import warnings
 
@@ -25,7 +26,10 @@ from dataset_files import (
 
 
 from .actions import ActionQueue
-from .review_store import ReviewStore, SESSION_SECONDS
+from .audit_jobs import AuditJobs
+from .review_store import ReviewStore, SESSION_SECONDS, token_hash
+from .settings import StorageUnavailable, load_settings
+from .station_leases import StationLeases
 
 
 @dataclass
@@ -42,14 +46,29 @@ def camera_folder(path):
 
 
 class Viewer:
-    def __init__(self, root):
+    def __init__(self, root, mount=None):
         self.root = root.resolve()
         self.images = {}
         self.paths = {}
         self.lock = RLock()
+        self.mount = mount
+        self.io_slots = BoundedSemaphore(8)
+
+    def check_storage(self, *paths):
+        if self.mount:
+            self.mount.check(self.root, *paths)
+
+    def station_for(self, folder):
+        selected = self.selected_folder(folder)
+        for station in station_folders(self.root):
+            if selected.is_relative_to(station):
+                return station.relative_to(self.root).as_posix()
+        raise ValueError("Choose one station folder to claim it")
 
     def selected_folder(self, name):
         folder = (self.root / name).absolute()
+        folder.relative_to(self.root)
+        self.check_storage(folder)
         if folder.resolve() != folder:
             raise ValueError("Choose a folder without redirected paths")
         folder.relative_to(self.root)
@@ -87,10 +106,15 @@ class Viewer:
                     })
         return result
 
-    def current(self, identifier):
+    def indexed_image(self, identifier):
         image = self.images.get(identifier)
         if image is None:
             raise ValueError("Image was moved or is no longer available. Reload the folder.")
+        return image
+
+    def current(self, identifier):
+        image = self.indexed_image(identifier)
+        self.check_storage(image.path)
         if image.path.resolve() != image.path:
             raise ValueError("Image path is redirected")
         stat = image.path.stat()
@@ -101,27 +125,30 @@ class Viewer:
     def preview(self, identifier):
         with self.lock:
             image = self.current(identifier)
-            data = image.path.read_bytes()
+        data = image.path.read_bytes()
         return render_preview(data), image.path.relative_to(self.root).as_posix()
 
     def proposal(self, identifier, action):
         with self.lock:
             image = self.current(identifier)
-            path = image.path
-            if action == "bad":
-                destination = image.station / "bad_images" / path.relative_to(image.station)
-            elif action in {"1X", "10X"} and path.parent.name in {"1X", "10X"}:
-                destination = path.parent.with_name(action) / path.name
-            elif action in {"K1", "K2"}:
-                camera = camera_folder(path)
-                if camera is None or image.station not in camera.parents:
-                    raise ValueError("Image must be inside a K1 or K2 camera folder")
-                destination = camera.with_name(action) / path.relative_to(camera)
-            else:
-                raise ValueError("Invalid move for this image")
-            if destination == path:
-                raise ValueError("Image is already in the requested folder")
-            return path, destination, image.fingerprint
+            return image.path, move_destination(image.path, image.station, action), image.fingerprint
+
+
+def move_destination(path, station, action):
+    if action == "bad":
+        destination = station / "bad_images" / path.relative_to(station)
+    elif action in {"1X", "10X"} and path.parent.name in {"1X", "10X"}:
+        destination = path.parent.with_name(action) / path.name
+    elif action in {"K1", "K2"}:
+        camera = camera_folder(path)
+        if camera is None or station not in camera.parents:
+            raise ValueError("Image must be inside a K1 or K2 camera folder")
+        destination = camera.with_name(action) / path.relative_to(camera)
+    else:
+        raise ValueError("Invalid move for this image")
+    if destination == path:
+        raise ValueError("Image is already in the requested folder")
+    return destination
 
 
 def render_preview(data):
@@ -163,11 +190,17 @@ class ViewerHandler(BaseHTTPRequestHandler):
         self.send_body(status, json.dumps(data).encode(), "application/json; charset=utf-8", cookie)
 
     def local_request(self):
+        if self.server.settings.origin:
+            return self.headers.get("Host", "").lower() == urlsplit(self.server.settings.origin).netloc.lower()
         try:
             hostname = urlsplit("http://" + self.headers.get("Host", "")).hostname
         except ValueError:
             return False
         return hostname in {"127.0.0.1", "localhost"}
+
+    def session_cookie(self, token, max_age):
+        secure = "; Secure" if self.server.settings.origin else ""
+        return f"review_session={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}"
 
     def session_token(self):
         try:
@@ -184,49 +217,91 @@ class ViewerHandler(BaseHTTPRequestHandler):
         query = parse_qs(route.query)
         store = self.server.store
         queue = self.server.queue
+        viewer = self.server.viewer
+        leases = self.server.leases
+        token = self.session_token()
+        lease_token = token_hash(token)
+        using_slot = False
         try:
             if route.path == "/":
                 html = Path(__file__).with_suffix(".html").read_bytes()
                 self.send_body(200, html, "text/html; charset=utf-8")
                 return
-            preview_data = None
-            with store.transaction() as db:
-                user = store.session(db, self.session_token())
+            if route.path in {"/api/stations", "/api/images", "/image"}:
+                using_slot = viewer.io_slots.acquire(blocking=False)
+                if not using_slot:
+                    raise StorageUnavailable("File reads are busy. Try again shortly.")
+            preview_action = None
+            with store.transaction(write=False) as db:
+                user = store.session(db, token)
                 if user is None:
                     self.send_json(401, {"error": "Sign in to continue"})
                     return
                 if route.path == "/api/session":
-                    self.send_json(200, {key: user[key] for key in ("username", "role", "csrf")})
+                    body = {key: user[key] for key in ("username", "role", "csrf")}
+                    body["station_lease_seconds"] = leases.seconds if leases.enabled(user) else 0
+                    body["ai_audits"] = bool(user["role"] == "admin" and self.server.audit_jobs)
+                    self.send_json(200, body)
                     return
                 if route.path == "/api/actions":
                     self.send_json(200, {"actions": queue.list(user)})
                     return
                 if route.path == "/image" and "proposal" in query and user["role"] == "admin":
-                    _, _, action = queue.find(user, query["proposal"][0])
-                    if action["status"] != "pending" or not queue.matches(action["source"], action["fingerprint"]):
-                        raise ValueError("Proposal preview is no longer available")
-                    preview_data = queue.path(action["source"]).read_bytes()
-            viewer = self.server.viewer
-            if route.path == "/api/images":
-                images = viewer.scan(query.get("folder", ["."])[0])
+                    _, _, preview_action = queue.find(user, query["proposal"][0])
+            if route.path == "/api/stations":
+                viewer.check_storage()
+                self.send_json(200, {"stations": [station.relative_to(viewer.root).as_posix()
+                                                   for station in station_folders(viewer.root)]})
+            elif route.path == "/api/audits" and user["role"] == "admin" and self.server.audit_jobs:
+                job = query.get("job", [""])[0]
+                if job:
+                    audit = self.server.audit_jobs.status(job)
+                    flags = self.server.audit_jobs.flags(job, query.get("after", [""])[0])
+                    self.send_json(200, {"audit": audit, "flags": flags})
+                else:
+                    self.send_json(200, {"jobs": self.server.audit_jobs.jobs()})
+            elif route.path == "/api/images":
+                folder = query.get("folder", ["."])[0]
+                if leases.enabled(user):
+                    station = viewer.station_for(folder)
+                    with store.transaction(write=False) as db:
+                        leases.require(db, user, lease_token, station)
+                images = viewer.scan(folder)
                 self.send_json(200, {"images": images, "root": str(viewer.root)})
             elif route.path == "/image":
-                if preview_data is not None:
-                    preview = render_preview(preview_data)
+                if preview_action is not None:
+                    source = preview_action["source"]
+                    if preview_action["status"] != "pending" or not queue.matches(
+                        source, preview_action["fingerprint"], preview_action.get("content_sha256")
+                    ):
+                        raise ValueError("Proposal preview is no longer available")
+                    preview = render_preview(queue.path(source).read_bytes())
                 else:
-                    preview, relative = viewer.preview(query.get("id", [""])[0])
+                    identifier = query.get("id", [""])[0]
+                    if leases.enabled(user):
+                        station = viewer.indexed_image(identifier).station.relative_to(viewer.root).as_posix()
+                        with store.transaction(write=False) as db:
+                            leases.require(db, user, lease_token, station)
+                    preview, relative = viewer.preview(identifier)
                     if user["role"] == "reviewer":
-                        with store.transaction():
+                        with store.transaction() as db:
+                            if leases.enabled(user):
+                                leases.require(db, user, lease_token, station)
                             store.log_view(user, relative)
                 self.send_body(200, preview, "image/jpeg")
             else:
                 self.send_json(404, {"error": "Unknown endpoint"})
+        except StorageUnavailable as error:
+            self.send_json(503, {"error": str(error)})
         except (OSError, ValueError, SyntaxError, Image.DecompressionBombError,
                 Image.DecompressionBombWarning, sqlite3.Error) as error:
             self.send_json(409, {"error": str(error)})
+        finally:
+            if using_slot:
+                viewer.io_slots.release()
 
     def do_POST(self):
-        expected_origin = "http://" + self.headers.get("Host", "")
+        expected_origin = self.server.settings.origin or ("http://" + self.headers.get("Host", ""))
         if (
             not self.local_request() or self.headers.get("Origin") != expected_origin
             or self.headers.get_content_type() != "application/json"
@@ -250,7 +325,7 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 if token is None:
                     self.send_json(401, {"error": "Sign-in failed. Check credentials or try again shortly."})
                     return
-                self.send_json(200, {}, f"review_session={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_SECONDS}")
+                self.send_json(200, {}, self.session_cookie(token, SESSION_SECONDS))
                 return
             token = self.session_token()
             with store.transaction() as db:
@@ -263,21 +338,63 @@ class ViewerHandler(BaseHTTPRequestHandler):
                     self.send_json(403, {"error": "Invalid session token"})
                     return
                 if self.path == "/api/logout":
+                    self.server.leases.release(db, token_hash(token))
                     store.logout(db, token)
                     result = {}
+                elif self.path == "/api/station-lease":
+                    leases = self.server.leases
+                    operation = payload.get("operation")
+                    if not leases.enabled(user):
+                        raise ValueError("Station leases only apply to reviewers")
+                    if operation == "release":
+                        leases.release(db, token_hash(token))
+                        result = {}
+                    else:
+                        folder = payload.get("folder")
+                        if not isinstance(folder, str) or operation not in ("claim", "renew"):
+                            raise ValueError("Expected a station folder and lease operation")
+                        station = self.server.viewer.station_for(folder)
+                        if operation == "claim":
+                            leases.claim(db, user, token_hash(token), station)
+                        else:
+                            leases.renew(db, user, token_hash(token), station)
+                        result = {"station": station}
+                elif self.path == "/api/audit-proposal":
+                    if user["role"] != "admin" or not self.server.audit_jobs:
+                        self.send_json(403, {"error": "Only admins can queue AI flags"})
+                        return
+                    job_id, relative = payload.get("job"), payload.get("path")
+                    if not isinstance(job_id, str) or not isinstance(relative, str):
+                        raise ValueError("Expected an audit job ID and image path")
+                    flag = self.server.audit_jobs.flag(job_id, relative)
+                    path = queue.path(relative)
+                    viewer = self.server.viewer
+                    station = viewer.station_for(path.parent.relative_to(viewer.root).as_posix())
+                    destination = move_destination(path, viewer.root / station, flag["action"])
+                    stat = path.stat()
+                    result = queue.propose(user, path, destination, (stat.st_size, stat.st_mtime_ns), audit=flag)
                 elif self.path in {"/api/move", "/api/decision", "/api/undo"}:
                     identifier = payload.get("id")
                     if not isinstance(identifier, str):
                         raise ValueError("Expected action or image ID")
-                    queue.recover()
                     if self.path == "/api/move":
                         action = payload.get("action")
                         if not isinstance(action, str):
                             raise ValueError("Expected move action")
                         with self.server.viewer.lock:
+                            if self.server.leases.enabled(user):
+                                station = self.server.viewer.indexed_image(identifier).station
+                                self.server.leases.require(
+                                    db, user, token_hash(token),
+                                    station.relative_to(self.server.viewer.root).as_posix(),
+                                )
                             proposal = self.server.viewer.proposal(identifier, action)
+                            if user["role"] == "admin":
+                                queue.recover()
                             result = queue.propose(user, *proposal)
                     elif self.path == "/api/undo":
+                        if user["role"] == "admin":
+                            queue.recover()
                         result = queue.undo(user, identifier)
                     else:
                         decision = payload.get("decision")
@@ -286,37 +403,43 @@ class ViewerHandler(BaseHTTPRequestHandler):
                         if decision in ("apply", "reject") and user["role"] != "admin":
                             self.send_json(403, {"error": "Only admins can apply or reject proposals"})
                             return
+                        if decision == "apply":
+                            queue.recover()
                         result = queue.decide(user, identifier, decision)
                 else:
                     self.send_json(404, {"error": "Unknown endpoint"})
                     return
-            cookie = "review_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0" if self.path == "/api/logout" else None
+            cookie = self.session_cookie("", 0) if self.path == "/api/logout" else None
             self.send_json(200, result, cookie)
+        except StorageUnavailable as error:
+            self.send_json(503, {"error": str(error)})
         except (OSError, ValueError, sqlite3.Error) as error:
             self.send_json(409, {"error": str(error)})
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("folder", type=Path, help="Station folder or dataset root on this machine")
-    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("folder", nargs="?", type=Path, help="Station folder or dataset root on this machine")
+    parser.add_argument("--config", type=Path, help="TOML deployment configuration")
+    parser.add_argument("--port", type=int)
     parser.add_argument("--state-dir", type=Path, help="Private directory for accounts, actions and views")
     accounts = parser.add_mutually_exclusive_group()
     accounts.add_argument("--create-admin", metavar="USERNAME")
     accounts.add_argument("--create-reviewer", metavar="USERNAME")
     accounts.add_argument("--disable-user", metavar="USERNAME")
     accounts.add_argument("--reset-password", metavar="USERNAME")
+    accounts.add_argument("--migrate-state-from", type=Path, metavar="OLD_ROOT")
     args = parser.parse_args()
-    root = args.folder.resolve()
-    if not root.is_dir() or any(part.lower() in QUARANTINE_FOLDERS for part in root.parts):
-        parser.error("Choose a station folder or dataset root outside quarantine")
-    if not 1 <= args.port <= 65535:
-        parser.error("Port must be between 1 and 65535")
-    state = (args.state_dir or root.with_name(f".{root.name}-review")).resolve()
-    if state.is_relative_to(root) or root.is_relative_to(state):
-        parser.error("Choose a private state directory separate from the dataset")
     try:
-        store = ReviewStore(state, root)
+        settings = load_settings(args.config, args.folder, args.state_dir, args.port)
+        root, state = settings.root, settings.state
+        if any(part.lower() in QUARANTINE_FOLDERS for part in root.parts):
+            raise ValueError("Choose a station folder or dataset root outside quarantine")
+        previous = args.migrate_state_from.resolve() if args.migrate_state_from else None
+        store = ReviewStore(state, root, migrate_from=previous)
+        if previous:
+            print(f"Migrated review state from {previous} to {root}")
+            return
         if args.create_admin or args.create_reviewer or args.reset_password:
             password = getpass("Password: ")
             if password != getpass("Confirm password: "):
@@ -330,27 +453,35 @@ def main():
         if args.disable_user:
             store.update_user(args.disable_user, "disable")
             return
-        queue = ActionQueue(store, root)
+        queue = ActionQueue(store, root, mount=settings.mount)
         with store.transaction() as db:
             if not db.execute("SELECT 1 FROM users WHERE role = 'admin' AND enabled = 1").fetchone():
                 raise ValueError("Create an admin with --create-admin USERNAME first")
             queue.recover()
         warnings.filterwarnings("error", category=Image.DecompressionBombWarning)
-        server = ThreadingHTTPServer(("127.0.0.1", args.port), ViewerHandler)
-    except (OSError, ValueError, sqlite3.Error) as error:
+        server = ThreadingHTTPServer((settings.host, settings.port), ViewerHandler, bind_and_activate=False)
+        with server:
+            if settings.cert:
+                tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                tls.load_cert_chain(settings.cert, settings.key)
+                server.socket = tls.wrap_socket(server.socket, server_side=True)
+            server.server_bind()
+            server.server_activate()
+            server.viewer = Viewer(root, settings.mount)
+            server.store = store
+            server.queue = queue
+            server.settings = settings
+            server.leases = StationLeases(settings.lease_seconds)
+            server.audit_jobs = AuditJobs(settings) if settings.audit.get("model_url") else None
+            print(f"Dataset {root}")
+            print(f"Listening on {settings.host}:{settings.port}")
+            print(f"Review state {state}", flush=True)
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                pass
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
         parser.exit(1, f"{error}\n")
-    server.viewer = Viewer(root)
-    server.store = store
-    server.queue = queue
-    print(f"Dataset {root}")
-    print(f"Viewer http://127.0.0.1:{args.port}")
-    print(f"Review state {state}", flush=True)
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.server_close()
 
 
 if __name__ == "__main__":
