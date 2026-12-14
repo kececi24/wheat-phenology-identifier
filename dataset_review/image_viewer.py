@@ -163,6 +163,12 @@ def render_preview(data):
     return output.getvalue()
 
 
+LABELING_ASSETS = {
+    "/labeling": ("labeling.html", "text/html; charset=utf-8"),
+    "/labeling.mjs": ("labeling.mjs", "text/javascript; charset=utf-8"),
+}
+
+
 class ViewerHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         # Keep terminal output focused on startup and completed moves.
@@ -223,6 +229,10 @@ class ViewerHandler(BaseHTTPRequestHandler):
         lease_token = token_hash(token)
         using_slot = False
         try:
+            if route.path in LABELING_ASSETS:
+                name, content_type = LABELING_ASSETS[route.path]
+                self.send_body(200, Path(__file__).with_name(name).read_bytes(), content_type)
+                return
             if route.path == "/":
                 html = Path(__file__).with_suffix(".html").read_bytes()
                 self.send_body(200, html, "text/html; charset=utf-8")
