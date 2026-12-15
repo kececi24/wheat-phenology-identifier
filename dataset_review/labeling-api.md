@@ -28,7 +28,7 @@ A work response has this shape.
 }
 ```
 
-`image_id` identifies the persistent dataset image. It may differ from a temporary preview ID. The preview URL uses the same origin and either `/image` or `/api/labeling/preview`. Use a null `image` when a station is complete or when no station has been selected. `label` is null or the existing label with `quality`, `magnification`, and `stages`. The save response may omit `stations`.
+`image_id` identifies the persistent dataset image. It may differ from a temporary preview ID. It is derived from the image's path relative to the dataset root, so it survives restarts and state migration but changes when an admin moves the file (for example from `10X` to `1X`). A moved image then appears as a new, unlabeled image, and its earlier label keeps the old ID and path. The preview URL uses the same origin and either `/image` or `/api/labeling/preview`. Use a null `image` when a station is complete or when no station has been selected. `label` is null or the existing label with `quality`, `magnification`, and `stages`. The save response may omit `stations`.
 
 - Quality codes are `bad`, `irrelevant`, `good`, and `unsure`. Magnification is `1X` or `10X`. Stages are sorted integers from 1 to 7, with one value or two distinct consecutive values. For `bad` and `irrelevant` the stage list may also be empty, because the stage often cannot be observed in those images.
 - Return an HTTP error with `{"error":"..."}` for failures. An invalid, stale, or unauthorized save must leave the bookmark unchanged. Calculate reviewer and role from the session.

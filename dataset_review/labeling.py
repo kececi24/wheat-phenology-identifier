@@ -6,7 +6,7 @@ import json
 import os
 import re
 from tempfile import NamedTemporaryFile
-from threading import RLock
+from threading import Lock
 
 from dataset_files import images_in_station, station_folders
 
@@ -53,26 +53,49 @@ class Labeling:
         self.leases = leases
         self.directory = store.directory / "labels"
         self.directory.mkdir(mode=0o700, exist_ok=True)
-        self.lock = RLock()
+        self.lock = Lock()
+        self.names = None
         self.stations = {}
+        self.csv_locks = {}
 
-    # Dataset order
+    # Dataset order. Folder scans can be slow on the network share, so they run without
+    # holding the database transaction or self.lock; only the cached results are swapped in.
 
-    def station_names(self):
-        self.viewer.check_storage()
-        return [station.relative_to(self.viewer.root).as_posix() for station in station_folders(self.viewer.root)]
+    def station_names(self, refresh=False):
+        with self.lock:
+            names = self.names
+        if refresh or names is None:
+            self.viewer.check_storage()
+            names = [station.relative_to(self.viewer.root).as_posix()
+                     for station in station_folders(self.viewer.root)]
+            with self.lock:
+                self.names = names
+        return names
 
     def images(self, station, refresh=False):
         """Return the station's images as an ordered list of (image_id, relative path)."""
         with self.lock:
-            if refresh or station not in self.stations:
-                if station not in self.station_names():
-                    raise ValueError("Unknown station")
-                folder = self.viewer.selected_folder(station)
-                entries = sorted(path.relative_to(self.viewer.root).as_posix()
-                                 for path in images_in_station(folder))
-                self.stations[station] = [(image_id(relative), relative) for relative in entries]
-            return self.stations[station]
+            entries = self.stations.get(station)
+        if refresh or entries is None:
+            if station not in self.station_names():
+                raise ValueError("Unknown station")
+            folder = self.viewer.selected_folder(station)
+            relatives = sorted(path.relative_to(self.viewer.root).as_posix()
+                               for path in images_in_station(folder))
+            entries = [(image_id(relative), relative) for relative in relatives]
+            with self.lock:
+                self.stations[station] = entries
+        return entries
+
+    def prepare_open(self, user, station):
+        """Rescan the folders an open request needs, before its write transaction starts."""
+        self.station_names(refresh=True)
+        if station is None:
+            with self.store.transaction(write=False) as db:
+                bookmark = db.execute("SELECT station FROM bookmarks WHERE user_id=?", (user["id"],)).fetchone()
+            station = bookmark["station"] if bookmark else None
+        if isinstance(station, str) and station in self.station_names():
+            self.images(station, refresh=True)
 
     def locate(self, station, identifier):
         for index, (candidate, relative) in enumerate(self.images(station)):
@@ -128,15 +151,13 @@ class Labeling:
             raise ValueError("Choose a station from the list")
         elif self.leases.enabled(user):
             self.leases.claim(db, user, token, station)
-        entries = self.images(station, refresh=True)
+        entries = self.images(station)
         index = None
-        if bookmark and bookmark["station"] == station:
-            if bookmark["image_id"] is None:
-                index = len(entries)
-            else:
-                index = next((i for i, (identifier, _) in enumerate(entries)
-                              if identifier == bookmark["image_id"]), None)
+        if bookmark and bookmark["station"] == station and bookmark["image_id"] is not None:
+            index = next((i for i, (identifier, _) in enumerate(entries)
+                          if identifier == bookmark["image_id"]), None)
         if index is None:
+            # Also covers a finished station, so images added to it later are offered.
             labeled = {row["image_id"] for row in db.execute(
                 "SELECT image_id FROM labels WHERE user_id=? AND station=?", (user["id"], station))}
             index = next((i for i, (identifier, _) in enumerate(entries) if identifier not in labeled),
@@ -152,6 +173,8 @@ class Labeling:
         station = bookmark["station"]
         self.leases.require(db, user, token, station)
         index, relative = self.locate(station, identifier)
+        if not (self.viewer.root / relative).is_file():
+            raise ValueError("This image was moved or removed. Open the station again.")
         db.execute("""INSERT INTO labels VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(user_id, image_id) DO UPDATE SET station=excluded.station, path=excluded.path,
             quality=excluded.quality, magnification=excluded.magnification, stages=excluded.stages,
@@ -178,7 +201,7 @@ class Labeling:
 
     @staticmethod
     def summary(db):
-        total = db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        total = db.execute("SELECT COUNT(*) FROM users WHERE enabled=1").fetchone()[0]
         rows = db.execute("""SELECT users.id, username, display_name, COUNT(labels.image_id) AS labeled_count
             FROM users LEFT JOIN labels ON labels.user_id = users.id
             WHERE role='labeler' GROUP BY users.id ORDER BY display_name, username""")
@@ -200,6 +223,13 @@ class Labeling:
 
     def write_csv(self, user_id):
         """Rewrite the labeler's CSV from SQLite. Safe to retry after any failure."""
+        with self.lock:
+            user_lock = self.csv_locks.setdefault(int(user_id), Lock())
+        # One writer per labeler, so an older snapshot can never replace a newer file.
+        with user_lock:
+            self._write_csv(user_id)
+
+    def _write_csv(self, user_id):
         with self.store.transaction(write=False) as db:
             rows = db.execute("""SELECT image_id, path, station, quality, magnification, stages, labeled_at
                 FROM labels WHERE user_id=? ORDER BY station, path""", (user_id,)).fetchall()

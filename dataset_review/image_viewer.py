@@ -189,6 +189,19 @@ class ViewerHandler(BaseHTTPRequestHandler):
             return user["role"] == "admin"
         return True
 
+    def prepare_labeling_open(self, token, payload):
+        """Scan folders for an authenticated labeler before the write transaction begins."""
+        store = self.server.store
+        with store.transaction(write=False) as db:
+            user = store.session(db, token)
+        csrf = self.headers.get("X-Viewer-Token", "")
+        if user is None or user["role"] != "labeler" or not hmac.compare_digest(csrf.encode(), user["csrf"].encode()):
+            return  # The transaction that follows reports the error.
+        try:
+            self.server.labeling.prepare_open(user, payload.get("station"))
+        except ValueError:
+            pass  # An invalid station is reported by the open request itself.
+
     def send_body(self, status, body, content_type, cookie=None, disposition=None):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
@@ -385,6 +398,8 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 self.send_json(200, {}, self.session_cookie(token, SESSION_SECONDS))
                 return
             token = self.session_token()
+            if self.path == "/api/labeling/open":
+                self.prepare_labeling_open(token, payload)
             with store.transaction() as db:
                 user = store.session(db, token)
                 if user is None:
@@ -413,6 +428,8 @@ class ViewerHandler(BaseHTTPRequestHandler):
                     operation = payload.get("operation")
                     if not leases.enabled(user):
                         raise ValueError("Station leases only apply to reviewers")
+                    if user["role"] == "labeler" and operation == "claim":
+                        raise ValueError("Open a station on the labeling page to claim it")
                     if operation == "release":
                         leases.release(db, token_hash(token))
                         result = {}

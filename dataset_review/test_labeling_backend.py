@@ -177,6 +177,8 @@ class AccountsAndResumeTest(LabelingBackendTest):
         self.assertEqual(status, 409)
         status, summary = admin.call("/api/labeling/admin/reviewers")
         self.assertEqual(summary["total_users"], 5)
+        self.server.store.update_user("reviewer", "disable")
+        self.assertEqual(admin.call("/api/labeling/admin/reviewers")[1]["total_users"], 4)
         self.assertIn({"id": self.labeler_id("deniz"), "username": "deniz", "display_name": "Deniz",
                        "labeled_count": 0}, summary["reviewers"])
         status, body = admin.call(f"/api/labeling/admin/csv?user_id={self.labeler_id('deniz')}")
@@ -246,6 +248,74 @@ class SaveValidationTest(LabelingBackendTest):
         self.assertEqual((status, body[:2]), (200, b"\xff\xd8"))
 
 
+class ReviewFixesTest(LabelingBackendTest):
+    def test_station_scan_does_not_hold_the_database_lock(self):
+        held = []
+        real = __import__("dataset_review.labeling", fromlist=["images_in_station"]).images_in_station
+
+        def scan(folder):
+            # Another user's write must be able to start while the folder is being scanned.
+            connection = sqlite3.connect(self.state / "accounts.sqlite3", timeout=0.2)
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                connection.rollback()
+            except sqlite3.OperationalError:
+                held.append(folder)
+            finally:
+                connection.close()
+            return real(folder)
+
+        browser = self.client("ayse")
+        with mock.patch("dataset_review.labeling.images_in_station", side_effect=scan) as patched:
+            status, _ = browser.call("/api/labeling/open", {"station": "01.01"})
+        self.assertEqual(status, 200)
+        self.assertTrue(patched.called)
+        self.assertEqual(held, [])
+
+    def test_finished_station_offers_images_added_later(self):
+        browser = self.client("can")
+        work = browser.call("/api/labeling/open", {"station": "01.01"})[1]
+        while work["image"]:
+            work = browser.save(work)[1]
+        self.assertEqual(browser.call("/api/labeling/open", {"station": "01.01"})[1]["image"], None)
+        added = self.root / "01.01" / "2015" / "K1" / "1X" / "01.01-2015_05_09-1X.jpeg"
+        Image.new("RGB", (32, 24)).save(added)
+        work = browser.call("/api/labeling/open", {"station": "01.01"})[1]
+        self.assertEqual(work["image"]["path"], added.relative_to(self.root).as_posix())
+
+    def test_saving_a_moved_image_is_rejected(self):
+        browser = self.client("ayse")
+        work = browser.call("/api/labeling/open", {"station": "02.03"})[1]
+        (self.root / work["image"]["path"]).unlink()
+        status, body = browser.save(work)
+        self.assertEqual(status, 409)
+        self.assertIn("moved", body["error"])
+        self.assertIsNone(self.csv_rows("ayse"))
+
+    def test_csv_writes_for_one_labeler_do_not_overlap(self):
+        labeling, active, overlaps = self.server.labeling, [], []
+        real = Labeling._write_csv
+
+        def slow(this, user_id):
+            if active:
+                overlaps.append(user_id)
+            active.append(user_id)
+            try:
+                threading.Event().wait(0.05)
+                real(this, user_id)
+            finally:
+                active.pop()
+
+        with mock.patch.object(Labeling, "_write_csv", slow):
+            threads = [threading.Thread(target=labeling.write_csv, args=(self.labeler_id("ayse"),))
+                       for _ in range(4)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        self.assertEqual(overlaps, [])
+
+
 class AccessTest(LabelingBackendTest):
     def test_labeler_cannot_read_csv_list_images_or_move(self):
         browser = self.client("ayse")
@@ -279,6 +349,7 @@ class LeaseTest(LabelingBackendTest):
         self.assertEqual(status, 409)
         self.assertEqual(can.call("/api/labeling/open", {"station": "02.03"})[0], 200)
         self.assertEqual(ayse.call("/api/station-lease", {"operation": "renew", "folder": "01.01"})[0], 200)
+        self.assertEqual(can.call("/api/station-lease", {"operation": "claim", "folder": "01.01"})[0], 409)
         # A resumed bookmark whose station is now held elsewhere asks for a new station.
         can.logout()
         ayse.call("/api/labeling/open", {"station": "02.03"})
