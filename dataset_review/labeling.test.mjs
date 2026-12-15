@@ -10,6 +10,14 @@ test("uses the seven project stages and serializes a consecutive pair in order",
   assert.deepEqual(labelPayload("stable-id", "unsure", "1X", [7]).stages, [7]);
 });
 
+test("bad and irrelevant images may omit the stage, other qualities may not", () => {
+  assert.deepEqual(labelPayload("image", "bad", "1X", []).stages, []);
+  assert.deepEqual(labelPayload("image", "irrelevant", "10X", []).stages, []);
+  assert.deepEqual(labelPayload("image", "bad", "1X", [3]).stages, [3]);
+  assert.throws(() => labelPayload("image", "unsure", "1X", []), /evre/);
+  assert.throws(() => labelPayload("image", "bad", "1X", [4, 7]), /ardışık/);
+});
+
 test("rejects invalid quality, magnification and stage choices before saving", () => {
   for (const invalid of [[], [4, 7], [4, 4], [1, 2, 3], [0], [8], ["4"]]) {
     assert.throws(() => labelPayload("image", "good", "1X", invalid), /evre/);

@@ -52,6 +52,14 @@ class ReviewStore:
             db.execute("""CREATE TABLE IF NOT EXISTS station_leases (
                 station TEXT PRIMARY KEY, session TEXT NOT NULL UNIQUE,
                 user_id INTEGER NOT NULL, expires INTEGER NOT NULL)""")
+            if "display_name" not in {row["name"] for row in db.execute("PRAGMA table_info(users)")}:
+                db.execute("ALTER TABLE users ADD COLUMN display_name TEXT NOT NULL DEFAULT ''")
+            db.execute("""CREATE TABLE IF NOT EXISTS labels (
+                user_id INTEGER NOT NULL, image_id TEXT NOT NULL, station TEXT NOT NULL,
+                path TEXT NOT NULL, quality TEXT NOT NULL, magnification TEXT NOT NULL,
+                stages TEXT NOT NULL, labeled_at TEXT NOT NULL, PRIMARY KEY (user_id, image_id))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS bookmarks (
+                user_id INTEGER PRIMARY KEY, station TEXT NOT NULL, image_id TEXT)""")
             setting = db.execute("SELECT root FROM settings").fetchone()
             if setting is None:
                 if migrate_from:
@@ -80,13 +88,17 @@ class ReviewStore:
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             yield db
 
-    def create_user(self, username, role, password):
-        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", username):
+    def create_user(self, username, role, password, display_name=""):
+        if not isinstance(username, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", username):
             raise ValueError("Use 1–64 letters, digits, dots, underscores or hyphens for the username")
+        if not isinstance(password, str):
+            raise ValueError("Expected a password")
         salt, digest = self.password_fields(password)
         with self.transaction() as db:
-            db.execute("INSERT INTO users(username, role, salt, password) VALUES (?, ?, ?, ?)",
-                       (username, role, salt, digest))
+            if db.execute("SELECT 1 FROM users WHERE username = ?", (username,)).fetchone():
+                raise ValueError("This username is already taken")
+            db.execute("INSERT INTO users(username, role, salt, password, display_name) VALUES (?, ?, ?, ?, ?)",
+                       (username, role, salt, digest, display_name))
 
     @staticmethod
     def password_fields(password):

@@ -27,6 +27,7 @@ from dataset_files import (
 
 from .actions import ActionQueue
 from .audit_jobs import AuditJobs
+from .labeling import Labeling
 from .review_store import ReviewStore, SESSION_SECONDS, token_hash
 from .settings import StorageUnavailable, load_settings
 from .station_leases import StationLeases
@@ -163,6 +164,11 @@ def render_preview(data):
     return output.getvalue()
 
 
+# Labeling accounts may only use these routes; dataset listings, galleries and moves stay closed to them.
+LABELER_ROUTES = {"/api/session", "/api/logout", "/api/station-lease", "/api/labeling/open",
+                  "/api/labeling/labels", "/api/labeling/preview"}
+LABELING_ADMIN_ROUTES = {"/api/labeling/admin/reviewers", "/api/labeling/admin/csv"}
+
 LABELING_ASSETS = {
     "/labeling": ("labeling.html", "text/html; charset=utf-8"),
     "/labeling.mjs": ("labeling.mjs", "text/javascript; charset=utf-8"),
@@ -174,9 +180,33 @@ class ViewerHandler(BaseHTTPRequestHandler):
         # Keep terminal output focused on startup and completed moves.
         pass
 
-    def send_body(self, status, body, content_type, cookie=None):
+    def route_allowed(self, user, path):
+        if user["role"] == "labeler":
+            return path in LABELER_ROUTES
+        if path in LABELER_ROUTES - {"/api/session", "/api/logout", "/api/station-lease"}:
+            return False
+        if path in LABELING_ADMIN_ROUTES:
+            return user["role"] == "admin"
+        return True
+
+    def prepare_labeling_open(self, token, payload):
+        """Scan folders for an authenticated labeler before the write transaction begins."""
+        store = self.server.store
+        with store.transaction(write=False) as db:
+            user = store.session(db, token)
+        csrf = self.headers.get("X-Viewer-Token", "")
+        if user is None or user["role"] != "labeler" or not hmac.compare_digest(csrf.encode(), user["csrf"].encode()):
+            return  # The transaction that follows reports the error.
+        try:
+            self.server.labeling.prepare_open(user, payload.get("station"))
+        except ValueError:
+            pass  # An invalid station is reported by the open request itself.
+
+    def send_body(self, status, body, content_type, cookie=None, disposition=None):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
+        if disposition:
+            self.send_header("Content-Disposition", disposition)
         if cookie:
             self.send_header("Set-Cookie", cookie)
         self.send_header("Content-Length", str(len(body)))
@@ -237,7 +267,11 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 html = Path(__file__).with_suffix(".html").read_bytes()
                 self.send_body(200, html, "text/html; charset=utf-8")
                 return
-            if route.path in {"/api/stations", "/api/images", "/image"}:
+            if route.path == "/api/labeling/reviewers":
+                with store.transaction(write=False) as db:
+                    self.send_json(200, {"reviewers": self.server.labeling.reviewers(db)})
+                return
+            if route.path in {"/api/stations", "/api/images", "/image", "/api/labeling/preview"}:
                 using_slot = viewer.io_slots.acquire(blocking=False)
                 if not using_slot:
                     raise StorageUnavailable("File reads are busy. Try again shortly.")
@@ -246,6 +280,12 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 user = store.session(db, token)
                 if user is None:
                     self.send_json(401, {"error": "Sign in to continue"})
+                    return
+                if not self.route_allowed(user, route.path):
+                    self.send_json(403, {"error": "This account cannot use this page"})
+                    return
+                if route.path == "/api/labeling/admin/reviewers":
+                    self.send_json(200, self.server.labeling.summary(db))
                     return
                 if route.path == "/api/session":
                     body = {key: user[key] for key in ("username", "role", "csrf")}
@@ -258,7 +298,26 @@ class ViewerHandler(BaseHTTPRequestHandler):
                     return
                 if route.path == "/image" and "proposal" in query and user["role"] == "admin":
                     _, _, preview_action = queue.find(user, query["proposal"][0])
-            if route.path == "/api/stations":
+            if route.path == "/api/labeling/admin/csv":
+                user_id = query.get("user_id", [""])[0]
+                if not user_id.isdigit():
+                    raise ValueError("Expected a user ID")
+                username, body = self.server.labeling.export(int(user_id))
+                self.send_body(200, body, "text/csv; charset=utf-8",
+                               disposition=f'attachment; filename="labels-{username}.csv"')
+            elif route.path == "/api/labeling/preview":
+                identifier = query.get("id", [""])[0]
+                with store.transaction(write=False) as db:
+                    relative = self.server.labeling.preview_path(db, user, lease_token, identifier)
+                path = viewer.root / relative
+                viewer.check_storage(path)
+                if path.resolve() != path:
+                    raise ValueError("Image path is redirected")
+                preview = render_preview(path.read_bytes())
+                with store.transaction() as db:
+                    store.log_view(user, relative)
+                self.send_body(200, preview, "image/jpeg")
+            elif route.path == "/api/stations":
                 viewer.check_storage()
                 self.send_json(200, {"stations": [station.relative_to(viewer.root).as_posix()
                                                    for station in station_folders(viewer.root)]})
@@ -320,6 +379,7 @@ class ViewerHandler(BaseHTTPRequestHandler):
             return
         store = self.server.store
         queue = self.server.queue
+        export_user = created = None
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 < length <= 8192:
@@ -338,6 +398,8 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 self.send_json(200, {}, self.session_cookie(token, SESSION_SECONDS))
                 return
             token = self.session_token()
+            if self.path == "/api/labeling/open":
+                self.prepare_labeling_open(token, payload)
             with store.transaction() as db:
                 user = store.session(db, token)
                 if user is None:
@@ -347,7 +409,17 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 if not hmac.compare_digest(csrf.encode(), user["csrf"].encode()):
                     self.send_json(403, {"error": "Invalid session token"})
                     return
-                if self.path == "/api/logout":
+                if not self.route_allowed(user, self.path):
+                    self.send_json(403, {"error": "This account cannot use this action"})
+                    return
+                if self.path == "/api/labeling/open":
+                    result = self.server.labeling.open(db, user, token_hash(token), payload.get("station"))
+                elif self.path == "/api/labeling/labels":
+                    result = self.server.labeling.save(db, user, token_hash(token), payload)
+                    export_user = user["id"]
+                elif self.path == "/api/labeling/admin/reviewers":
+                    created = (payload.get("username"), payload.get("display_name", ""), payload.get("password"))
+                elif self.path == "/api/logout":
                     self.server.leases.release(db, token_hash(token))
                     store.logout(db, token)
                     result = {}
@@ -356,6 +428,8 @@ class ViewerHandler(BaseHTTPRequestHandler):
                     operation = payload.get("operation")
                     if not leases.enabled(user):
                         raise ValueError("Station leases only apply to reviewers")
+                    if user["role"] == "labeler" and operation == "claim":
+                        raise ValueError("Open a station on the labeling page to claim it")
                     if operation == "release":
                         leases.release(db, token_hash(token))
                         result = {}
@@ -419,6 +493,16 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 else:
                     self.send_json(404, {"error": "Unknown endpoint"})
                     return
+            if created:
+                # Password hashing is slow, so create the account outside the session transaction.
+                self.server.labeling.create_labeler(*created)
+                result = {}
+            if export_user is not None:
+                # The label and bookmark are committed; a failed refresh is redone on the next save or download.
+                try:
+                    self.server.labeling.write_csv(export_user)
+                except (OSError, sqlite3.Error):
+                    result["csv_pending"] = True
             cookie = self.session_cookie("", 0) if self.path == "/api/logout" else None
             self.send_json(200, result, cookie)
         except StorageUnavailable as error:
@@ -436,6 +520,7 @@ def main():
     accounts = parser.add_mutually_exclusive_group()
     accounts.add_argument("--create-admin", metavar="USERNAME")
     accounts.add_argument("--create-reviewer", metavar="USERNAME")
+    accounts.add_argument("--create-labeler", metavar="USERNAME", help="Label-only account for /labeling")
     accounts.add_argument("--disable-user", metavar="USERNAME")
     accounts.add_argument("--reset-password", metavar="USERNAME")
     accounts.add_argument("--migrate-state-from", type=Path, metavar="OLD_ROOT")
@@ -450,12 +535,14 @@ def main():
         if previous:
             print(f"Migrated review state from {previous} to {root}")
             return
-        if args.create_admin or args.create_reviewer or args.reset_password:
+        if args.create_admin or args.create_reviewer or args.create_labeler or args.reset_password:
             password = getpass("Password: ")
             if password != getpass("Confirm password: "):
                 raise ValueError("Passwords do not match")
             if args.reset_password:
                 store.update_user(args.reset_password, "reset", password)
+            elif args.create_labeler:
+                store.create_user(args.create_labeler, "labeler", password)
             else:
                 store.create_user(args.create_admin or args.create_reviewer,
                                   "admin" if args.create_admin else "reviewer", password)
@@ -482,6 +569,7 @@ def main():
             server.queue = queue
             server.settings = settings
             server.leases = StationLeases(settings.lease_seconds)
+            server.labeling = Labeling(store, server.viewer, server.leases)
             server.audit_jobs = AuditJobs(settings) if settings.audit.get("model_url") else None
             print(f"Dataset {root}")
             print(f"Listening on {settings.host}:{settings.port}")

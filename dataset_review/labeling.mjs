@@ -10,6 +10,9 @@ export const magnifications = [
   ["10X", "10X", "Yakın çekim. Yaprak, sap veya başak gibi bitki ayrıntıları daha belirgindir."],
 ];
 
+// A stage cannot be observed in these images, so the stage may be left empty.
+export const stagelessQualities = ["bad", "irrelevant"];
+
 export const stages = [
   [1, "Ekim sonrası çimlenme", "Toprak çoğunlukla açıktır. İlk sürgünler henüz görünmüyor veya toprak yüzeyine yeni çıkıyor olabilir."],
   [2, "Çıkış ve yaprak gelişimi", "Fideler görünür ve ilk yapraklar açılmaya başlar."],
@@ -24,6 +27,9 @@ export function labelPayload(imageId, quality, magnification, selectedStages) {
   if (!qualities.some(([code]) => code === quality)) throw new Error("Bir görüntü kalitesi seçin.");
   if (!magnifications.some(([code]) => code === magnification)) throw new Error("Bir kamera açısı seçin.");
   const ordered = [...selectedStages].sort((a, b) => a - b);
+  if (ordered.length === 0 && stagelessQualities.includes(quality)) {
+    return {image_id: imageId, quality, magnification, stages: []};
+  }
   if (ordered.length < 1 || ordered.length > 2 ||
       ordered.some(stage => !Number.isInteger(stage) || stage < 1 || stage > 7)) {
     throw new Error("Bir evre veya iki ardışık evre seçin.");
