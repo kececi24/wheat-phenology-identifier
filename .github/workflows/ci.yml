@@ -28,6 +28,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - name: Install Pillow for the labeling backend tests
+        run: python -m pip install pillow
       - name: Check changes
         env:
           CI_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}

@@ -124,7 +124,7 @@ Every pull request and every push to `main` runs the **Basic checks** job in [`.
 
 - Check whitespace and conflict markers in the Git diff.
 - Check syntax in changed Python files with Python 3.11.
-- Run the dataset review UI tests with Node.js 22 when dataset review files, its shared image paths or viewer entry point, or CI files change.
+- Run the dataset review UI tests with Node.js 22 and the labeling backend tests with Python when dataset review files, its shared image paths or viewer entry point, or CI files change.
 
 `make ci` runs all of them in the same order as the pipeline. Run it before you push.
 
@@ -134,7 +134,7 @@ From the repository root, run the same checks on the committed changes in your b
 python .github/scripts/check_changes.py origin/main
 ```
 
-The checks use Git, Python 3.11, and Node.js 22. They run without project packages, datasets, or a GPU.
+The checks use Git, Python 3.11 with Pillow, and Node.js 22. They run without other project packages, datasets, or a GPU.
 
 ### When a check fails
 

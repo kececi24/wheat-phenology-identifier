@@ -4,6 +4,7 @@ import argparse
 import os
 from pathlib import Path
 import subprocess
+import sys
 
 
 REVIEW_TEST_INPUTS = {
@@ -11,6 +12,7 @@ REVIEW_TEST_INPUTS = {
     ".github/workflows/ci.yml",
     "dataset_cleaner/image_viewer.py",
     "dataset_files.py",
+    "tests/test_labeling_backend.py",
 }
 
 
@@ -39,6 +41,8 @@ def main() -> None:
 
     if any(name.startswith("dataset_review/") or name in REVIEW_TEST_INPUTS for name in paths):
         subprocess.run(["node", "--test", "dataset_review/labeling.test.mjs"], check=True)
+        subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "tests",
+                        "-p", "test_labeling_backend.py"], check=True)
     else:
         print("No changes affecting the dataset review tests")
 
