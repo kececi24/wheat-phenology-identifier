@@ -7,7 +7,7 @@ class StationLeases:
         self.seconds = seconds
 
     def enabled(self, user):
-        return bool(self.seconds and user["role"] == "reviewer")
+        return bool(self.seconds and user["role"] in {"reviewer", "labeler"})
 
     def claim(self, db, user, token, station):
         now = int(time.time())

@@ -2,6 +2,8 @@
 
 The Turkish phenology labeling interface is available at `/labeling`. It uses the separate labeling APIs documented in the [integration contract](labeling-api.md).
 
+Labeling uses `labeler` accounts. Admins create them on the labeling page, or with `--create-labeler USERNAME`. A labeler can only open stations, view the current station's images, and save labels; dataset listings, the gallery and moves return 403. Each labeler has one current label per image and a resume position in SQLite. The server also writes `labels/<user-id>.csv` in the state directory after every save. If that write fails, the label is still saved and the next save or admin download rewrites the CSV from SQLite. Image IDs are derived from the path relative to the dataset root, so they survive restarts and state migration. Station leases apply to labelers in the same way as reviewers.
+
 ## QNAP and team deployment
 
 Mount the QNAP dataset on the Linux app server first. NFSv4 and SMB can use the same folder layout as the existing project. The app accepts an already mounted share. An SSHFS mount is also configurable, but use it for moves only after verifying cross-folder hard links and undo on that share. Keep each image and its allowed destinations on the same filesystem. Store the account database, actions, and audit progress on local disk.
