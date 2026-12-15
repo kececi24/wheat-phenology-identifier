@@ -11,6 +11,6 @@ Decisions:
 - Saving is allowed only for the reviewer's current image; anything else is stale and changes nothing.
 - `bad` and `irrelevant` labels may have no stage, because the stage is often not observable in those frames. `good` and `unsure` still need one stage or two consecutive stages. The frontend, its tests, and the contract were updated with this rule.
 
-Validation: `tests/test_labeling_backend.py` exercises every acceptance criterion through the real HTTP handler with a scratch dataset, plus leases, stale saves, CSV retry, and previews. Deliberately breaking the labeler route check or the stage rule fails the tests. CI now installs Pillow and runs these tests with the Node UI tests.
+Validation: `dataset_review/test_labeling_backend.py` exercises every acceptance criterion through the real HTTP handler with a scratch dataset, plus leases, stale saves, CSV retry, and previews. Deliberately breaking the labeler route check or the stage rule fails the tests. CI now installs Pillow and runs these tests with the Node UI tests.
 
 Remaining: open the PR, run the page against a real dataset with the interface owner, then Phase 2.
