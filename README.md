@@ -136,6 +136,12 @@ Evaluated across complete held-out physical stations (2,166 unique held-out pred
 
 ---
 
+## Archived Experiments
+Old experiments that are no longer actively maintained (`archive/` folder) have been removed from `main`.
+They remain preserved in Git history at tag `archive/pre-cleanup-2026`:
+- Browse on GitHub: Switch the branch/tag dropdown to `archive/pre-cleanup-2026`
+- Inspect locally: `git checkout archive/pre-cleanup-2026`
+
 ## Documentation Index
 
 The repository features comprehensive modular documentation under [`docs/`](docs/):
@@ -197,7 +203,7 @@ wheat-phenology-identifier/
 │   ├── labeling_bbch_iso_dates.xlsx # Canonical annotations with field observational notes
 │   └── Fenolojik_Evreler_v3.xlsx    # Initial historical field observation workbook
 ├── docs/                            # Modular technical documentation guides
-├── archive/                         # Preserved historical experiments (CNN, CNN3D, DINOv2)
+├── archive/                         # Preserved historical experiments (CNN, CNN3D, DINOv2) (Removed from main)
 ├── requirements.txt                 # Core repository Python dependencies
 └── README.md                        # Central repository documentation (this file)
 ```
