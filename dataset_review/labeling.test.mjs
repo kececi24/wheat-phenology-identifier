@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {labelPayload, safePreviewURL, saveAndAdvance, stages} from "./labeling.mjs";
+import {galleryImages, labelPayload, safePreviewURL, saveAndAdvance, stageExamples, stages} from "./labeling.mjs";
 
 test("uses the seven project stages and serializes a consecutive pair in order", () => {
   assert.deepEqual(stages.map(([code]) => code), [1, 2, 3, 4, 5, 6, 7]);
@@ -54,4 +54,19 @@ test("previews are restricted to same-origin image endpoints", () => {
   for (const path of ["https://other.example/image", "/api/actions", "javascript:alert(1)"]) {
     assert.throws(() => safePreviewURL(path, origin), /geçersiz/);
   }
+});
+
+test("gallery shows 1, 4 or 8 ordered images and adapts to a short or legacy response", () => {
+  const images = Array.from({length: 8}, (_, i) => ({image_id: String(i), position: i + 1, label: null}));
+  for (const size of [1, 4, 8]) {
+    assert.deepEqual(galleryImages({images}, size), images.slice(0, size));
+  }
+  assert.deepEqual(galleryImages({images: images.slice(6)}, 8), images.slice(6));
+  assert.deepEqual(galleryImages({image: {image_id: "0"}, position: 1, label: null}, 8), [images[0]]);
+  assert.deepEqual(galleryImages({image: null}, 4), []);
+});
+
+test("each guide stage has a capture date", () => {
+  assert.equal(stageExamples.length, stages.length);
+  for (const date of stageExamples) assert.match(date, /^\d{4}-\d{2}-\d{2}$/);
 });

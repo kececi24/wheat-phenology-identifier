@@ -16,6 +16,7 @@ QUALITIES = ("bad", "irrelevant", "good", "unsure")
 # A stage cannot be observed when the field is hidden or out of frame, so these may omit it.
 STAGELESS_QUALITIES = {"bad", "irrelevant"}
 MAGNIFICATIONS = ("1X", "10X")
+GALLERY_SIZE = 8
 CSV_COLUMNS = ("image_id", "path", "station", "quality", "magnification", "stages", "labeled_at")
 
 
@@ -115,20 +116,22 @@ class Labeling:
 
     def work(self, db, user, station, index):
         entries = self.images(station) if station else []
-        image = None
-        if station and index < len(entries):
-            identifier, relative = entries[index]
-            image = {"image_id": identifier, "path": relative,
-                     "preview_url": "/api/labeling/preview?id=" + identifier}
+        images = []
+        for position, (identifier, relative) in enumerate(entries[index:index + GALLERY_SIZE], index + 1):
+            images.append({"image_id": identifier, "path": relative,
+                           "preview_url": "/api/labeling/preview?id=" + identifier,
+                           "position": position, "label": self.label(db, user, identifier)})
+        current = images[0] if images else None
+        if station:
+            identifier = current["image_id"] if current else None
             db.execute("INSERT OR REPLACE INTO bookmarks VALUES (?, ?, ?)", (user["id"], station, identifier))
-        elif station:
-            db.execute("INSERT OR REPLACE INTO bookmarks VALUES (?, ?, NULL)", (user["id"], station))
         return {
             "station": station,
-            "position": index + 1 if image else len(entries),
+            "position": current["position"] if current else len(entries),
             "total": len(entries),
-            "image": image,
-            "label": self.label(db, user, image["image_id"]) if image else None,
+            "image": {key: current[key] for key in ("image_id", "path", "preview_url")} if current else None,
+            "label": current["label"] if current else None,
+            "images": images,
         }
 
     def open(self, db, user, token, station):
@@ -136,7 +139,7 @@ class Labeling:
         bookmark = db.execute("SELECT station, image_id FROM bookmarks WHERE user_id=?", (user["id"],)).fetchone()
         stations = self.station_names()
         unselected = {"stations": stations, "station": None, "position": 0, "total": 0,
-                      "image": None, "label": None}
+                      "image": None, "label": None, "images": []}
         if station is None:
             if bookmark is None or bookmark["station"] not in stations:
                 return unselected
@@ -168,11 +171,16 @@ class Labeling:
         """Store the label and advance the bookmark in the caller's transaction."""
         identifier, quality, magnification, stages = validate_label(payload)
         bookmark = db.execute("SELECT station, image_id FROM bookmarks WHERE user_id=?", (user["id"],)).fetchone()
-        if bookmark is None or bookmark["image_id"] != identifier:
-            raise ValueError("This image is no longer your current image. Open the station again.")
+        if bookmark is None or bookmark["image_id"] is None:
+            raise ValueError("This image is no longer in your current gallery. Open the station again.")
         station = bookmark["station"]
         self.leases.require(db, user, token, station)
-        index, relative = self.locate(station, identifier)
+        first_index, _ = self.locate(station, bookmark["image_id"])
+        entries = self.images(station)
+        gallery = dict(entries[first_index:first_index + GALLERY_SIZE])
+        if identifier not in gallery:
+            raise ValueError("This image is no longer in your current gallery. Open the station again.")
+        relative = gallery[identifier]
         if not (self.viewer.root / relative).is_file():
             raise ValueError("This image was moved or removed. Open the station again.")
         db.execute("""INSERT INTO labels VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -180,7 +188,12 @@ class Labeling:
             quality=excluded.quality, magnification=excluded.magnification, stages=excluded.stages,
             labeled_at=excluded.labeled_at""",
             (user["id"], identifier, station, relative, quality, magnification, json.dumps(stages), timestamp()))
-        return self.work(db, user, station, index + 1)
+        # Saving ahead must preserve the first unfinished image as the resume point.
+        if identifier == bookmark["image_id"]:
+            first_index += 1
+            while first_index < len(entries) and self.label(db, user, entries[first_index][0]) is not None:
+                first_index += 1
+        return self.work(db, user, station, first_index)
 
     def preview_path(self, db, user, token, identifier):
         bookmark = db.execute("SELECT station FROM bookmarks WHERE user_id=?", (user["id"],)).fetchone()

@@ -230,6 +230,42 @@ class SaveValidationTest(LabelingBackendTest):
         self.assertEqual(browser.save(work)[0], 200)
         self.assertEqual(browser.save(work)[0], 409)
 
+    def test_gallery_saves_out_of_order_without_skipping_unfinished_images(self):
+        for day in range(4, 6):
+            for zoom in ("1X", "10X"):
+                path = self.root / "01.01" / "2015" / "K1" / zoom / f"01.01-2015_05_0{day}-{zoom}.jpeg"
+                Image.new("RGB", (32, 24)).save(path)
+
+        browser = self.client("ayse")
+        status, work = browser.call("/api/labeling/open", {"station": "01.01"})
+        self.assertEqual(status, 200)
+        self.assertEqual(work["total"], 10)
+        self.assertEqual([image["position"] for image in work["images"]], list(range(1, 9)))
+        gallery = work["images"]
+        outside = image_id("01.01/2015/K1/1X/01.01-2015_05_04-1X.jpeg")
+        self.assertEqual(browser.save({"image": {"image_id": outside}})[0], 409)
+
+        status, after = browser.save({"image": gallery[2]}, stages=(3, 4))
+        self.assertEqual(status, 200)
+        self.assertEqual(after["image"], work["image"])
+        self.assertEqual(after["images"][2]["label"]["stages"], [3, 4])
+        resumed = browser.call("/api/labeling/open", {"station": None})[1]
+        self.assertEqual(resumed["image"], work["image"])
+        for expected_position in (2, 4):
+            status, resumed = browser.save(resumed)
+            self.assertEqual(status, 200)
+            self.assertEqual(resumed["position"], expected_position)
+        self.assertEqual(len(resumed["images"]), 7)
+        self.assertEqual({row["image_id"] for row in self.csv_rows("ayse")},
+                         {image["image_id"] for image in gallery[:3]})
+
+    def test_guide_examples_load_without_a_dataset_session(self):
+        browser = self.client()
+        for stage in range(1, 8):
+            status, body = browser.call(f"/labeling/examples/{stage}.jpg")
+            self.assertEqual((status, body[:2]), (200, b"\xff\xd8"))
+        self.assertNotEqual(browser.call("/labeling/examples/8.jpg")[0], 200)
+
     def test_failed_csv_refresh_is_retried(self):
         browser = self.client("can")
         work = browser.call("/api/labeling/open", {"station": "01.01"})[1]

@@ -172,6 +172,8 @@ LABELING_ADMIN_ROUTES = {"/api/labeling/admin/reviewers", "/api/labeling/admin/c
 LABELING_ASSETS = {
     "/labeling": ("labeling.html", "text/html; charset=utf-8"),
     "/labeling.mjs": ("labeling.mjs", "text/javascript; charset=utf-8"),
+    **{f"/labeling/examples/{stage}.jpg": (f"stage_examples/stage-{stage}.jpg", "image/jpeg")
+       for stage in range(1, 8)},
 }
 
 
@@ -261,7 +263,7 @@ class ViewerHandler(BaseHTTPRequestHandler):
         try:
             if route.path in LABELING_ASSETS:
                 name, content_type = LABELING_ASSETS[route.path]
-                self.send_body(200, Path(__file__).with_name(name).read_bytes(), content_type)
+                self.send_body(200, (Path(__file__).parent / name).read_bytes(), content_type)
                 return
             if route.path == "/":
                 html = Path(__file__).with_suffix(".html").read_bytes()

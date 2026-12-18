@@ -23,6 +23,11 @@ export const stages = [
   [7, "Olgunlaşma", "Daneler sertleşir ve bitkinin yeşil rengi azalır. Sararma tek başına yeterli kanıt değildir."],
 ];
 
+export const stageExamples = [
+  "2014-12-13", "2015-02-04", "2015-02-26", "2015-04-03",
+  "2015-05-13", "2015-05-22", "2015-06-10",
+];
+
 export function labelPayload(imageId, quality, magnification, selectedStages) {
   if (!qualities.some(([code]) => code === quality)) throw new Error("Bir görüntü kalitesi seçin.");
   if (!magnifications.some(([code]) => code === magnification)) throw new Error("Bir kamera açısı seçin.");
@@ -53,10 +58,19 @@ export function safePreviewURL(value, origin) {
   return url.pathname + url.search;
 }
 
+export function galleryImages(work, size) {
+  const images = work.images ?? (work.image
+    ? [{...work.image, position: work.position, label: work.label}] : []);
+  return images.slice(0, size);
+}
+
 async function init(document, fetch, location) {
   const el = id => document.getElementById(id);
   let session;
   let work;
+  let selected;
+  const drafts = new Map();
+  const pageSize = () => Number(el("page-size").value);
   let busy = false;
   let heartbeat;
   const status = message => { el("status").textContent = message; };
@@ -86,6 +100,8 @@ async function init(document, fetch, location) {
   async function run(task) {
     if (busy) return;
     busy = true;
+    el("page-size").disabled = true;
+    el("label-form").inert = true;
     showError(null);
     for (const button of document.querySelectorAll("button[data-lock], form button[type=submit]")) button.disabled = true;
     try {
@@ -95,7 +111,9 @@ async function init(document, fetch, location) {
     } finally {
       busy = false;
       for (const button of document.querySelectorAll("button[data-lock], form button[type=submit]")) button.disabled = false;
-      el("save").disabled = !work?.image;
+      el("page-size").disabled = false;
+      el("label-form").inert = false;
+      el("save").disabled = !selected;
     }
   }
 
@@ -126,6 +144,17 @@ async function init(document, fetch, location) {
       const definition = document.createElement("dd");
       term.textContent = Number.isInteger(code) ? code + ". " + name : name;
       definition.textContent = description;
+      if (Number.isInteger(code)) {
+        const example = document.createElement("figure");
+        const photo = document.createElement("img");
+        photo.src = "/labeling/examples/" + code + ".jpg";
+        photo.alt = name + " evresi için buğday tarlası örneği";
+        photo.loading = "lazy";
+        const caption = document.createElement("figcaption");
+        caption.textContent = "İstasyon 02.02 · K1 · 10X · " + stageExamples[code - 1];
+        example.append(photo, caption);
+        definition.append(example);
+      }
       list.append(term, definition);
     }
     el("guide").append(title, list);
@@ -160,20 +189,22 @@ async function init(document, fetch, location) {
     }
   }
 
-  function renderWork(next) {
-    const image = next.image;
-    const preview = image ? safePreviewURL(image.preview_url, location.origin) : "";
-    work = next;
+  function readDraft() {
+    const data = new FormData(el("label-form"));
+    return {quality: data.get("quality"), magnification: data.get("magnification"),
+            stages: data.getAll("stages").map(Number)};
+  }
+
+  function selectImage(image) {
+    selected = image;
+    for (const button of el("gallery").children) {
+      button.setAttribute("aria-pressed", String(button.dataset.imageId === image?.image_id));
+    }
+    el("image-name").textContent = image?.path ?? "";
+    el("progress").textContent = image ? image.position + " / " + work.total : "";
     const form = el("label-form");
     form.reset();
-    el("station").value = next.station ?? "";
-    el("frame").hidden = !image;
-    if (image) el("frame").src = preview;
-    else el("frame").removeAttribute("src");
-    el("image-name").textContent = image ? image.path
-      : (next.station ? "Bu istasyonda sıradaki görüntü yok." : "Başlamak için bir istasyon seçin.");
-    el("progress").textContent = image ? next.position + " / " + next.total : "";
-    const label = next.label;
+    const label = image && (drafts.get(image.image_id) ?? image.label);
     if (label) {
       for (const input of form.querySelectorAll("input")) {
         input.checked = input.name === "stages"
@@ -183,6 +214,52 @@ async function init(document, fetch, location) {
     }
     for (const fieldset of form.querySelectorAll("fieldset")) fieldset.disabled = !image;
     el("save").disabled = busy || !image;
+  }
+
+  function renderWork(next, prefer = () => false) {
+    const visible = galleryImages(next, pageSize());
+    const previews = visible.map(image => safePreviewURL(image.preview_url, location.origin));
+    work = next;
+    el("station").value = next.station ?? "";
+    const empty = el("gallery-empty");
+    empty.hidden = Boolean(visible.length);
+    empty.textContent = next.station ? "Bu istasyonda sıradaki görüntü yok." : "Başlamak için bir istasyon seçin.";
+
+    const gallery = el("gallery");
+    gallery.dataset.size = pageSize();
+    const existingCards = new Map([...gallery.children].map(card => [card.dataset.imageId, card]));
+    gallery.replaceChildren(...visible.map((image, index) => {
+      let card = existingCards.get(image.image_id);
+      if (!card) {
+        card = document.createElement("button");
+        card.type = "button";
+        card.className = "gallery-card";
+        card.dataset.lock = "";
+        card.dataset.imageId = image.image_id;
+
+        const photo = document.createElement("img");
+        photo.alt = "";
+        const name = document.createElement("span");
+        name.className = "gallery-name";
+        name.textContent = image.path.split("/").at(-1);
+        const saved = document.createElement("span");
+        saved.textContent = "Etiketlendi";
+        card.append(photo, name, saved);
+      }
+      card.disabled = busy;
+      const photo = card.firstElementChild;
+      if (photo.getAttribute("src") !== previews[index]) photo.src = previews[index];
+      card.lastElementChild.hidden = !image.label;
+      card.onclick = () => {
+        if (busy || image === selected) return;
+        if (selected) drafts.set(selected.image_id, readDraft());
+        selectImage(image);
+        showError(null);
+        status("");
+      };
+      return card;
+    }));
+    selectImage(visible.find(prefer) ?? visible[0]);
   }
 
   function renewLease() {
@@ -195,8 +272,8 @@ async function init(document, fetch, location) {
         await request("/api/station-lease", {operation: "renew", folder: active.station});
       } catch (error) {
         if (work === active && !busy) {
-          work = {...active, image: null};
-          el("save").disabled = true;
+          renderWork({...active, image: null, images: []});
+          el("gallery-empty").textContent = "Devam etmek için istasyonu yeniden açın.";
           showError(error);
         }
       }
@@ -231,6 +308,8 @@ async function init(document, fetch, location) {
       el("station").replaceChildren(option("", "İstasyon seçin"),
         ...next.stations.map(name => option(name, name)));
     }
+    if (work?.station !== next.station) drafts.clear();
+    else if (selected) drafts.set(selected.image_id, readDraft());
     renderWork(next);
     renewLease();
   }
@@ -272,14 +351,23 @@ async function init(document, fetch, location) {
     event.preventDefault();
     return run(() => openStation(el("station").value));
   };
+  el("page-size").onchange = () => {
+    if (!work) return;
+    const previous = selected?.image_id;
+    if (selected) drafts.set(previous, readDraft());
+    renderWork(work, image => image.image_id === previous);
+  };
   el("label-form").onsubmit = event => {
     event.preventDefault();
-    if (!work?.image) return;
+    if (!selected) return;
     return run(async () => {
-      const data = new FormData(event.currentTarget);
-      const payload = labelPayload(work.image.image_id, data.get("quality"), data.get("magnification"),
-                                   data.getAll("stages").map(Number));
-      await saveAndAdvance(body => request("/api/labeling/labels", body), payload, renderWork);
+      const {image_id, position} = selected;
+      const {quality, magnification, stages} = readDraft();
+      const payload = labelPayload(image_id, quality, magnification, stages);
+      await saveAndAdvance(body => request("/api/labeling/labels", body), payload, next => {
+        drafts.delete(image_id);
+        renderWork(next, image => image.position > position && !image.label);
+      });
       status("Etiket kaydedildi.");
     });
   };
